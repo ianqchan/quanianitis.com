@@ -1,0 +1,80 @@
+name: quanianitis.com rollback staging
+
+# Serve an already-published release again. Because upload.yaml writes each
+# build to its own immutable releases/<sha>/ prefix and never overwrites one,
+# rolling back needs no rebuild and no bucket mutation: point the cluster at
+# older bytes and let ArgoCD roll a new pod.
+#
+# The input is the *site* commit sha whose export should be served — the same
+# sha that appears in the deploy commit message of the upload run, and in
+# infra/charts/quanianitis-site/s3.env of the homelab repo at that time.
+#
+# This is deliberately the deploy-staging job of upload.yaml minus the build and
+# the upload: if it ever needs the upload too, the release was not immutable and
+# the model is broken.
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Commit sha of the release prefix to serve (e.g. 278e17c...)"
+        required: true
+        type: string
+
+jobs:
+  rollback-staging:
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+    env:
+      # workflow_dispatch inputs are not exported as environment variables; the
+      # steps below reference $RELEASE, so bind it here or `set -u` kills the run.
+      RELEASE: ${{ inputs.release }}
+      RCLONE_CONFIG_HOME_TYPE: s3
+      RCLONE_CONFIG_HOME_PROVIDER: Ceph
+      RCLONE_CONFIG_HOME_ENDPOINT: ${{ secrets.HOMELAB_S3_ENDPOINT }}
+      RCLONE_CONFIG_HOME_ACCESS_KEY_ID: ${{ secrets.HOMELAB_S3_ACCESS_KEY }}
+      RCLONE_CONFIG_HOME_SECRET_ACCESS_KEY: ${{ secrets.HOMELAB_S3_SECRET_KEY }}
+      RCLONE_CONFIG_HOME_FORCE_PATH_STYLE: "true"
+    steps:
+      - name: Install rclone
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/rclone.zip \
+            https://downloads.rclone.org/v1.67.0/rclone-v1.67.0-linux-amd64.zip
+          unzip -q /tmp/rclone.zip -d /tmp/rclone
+          sudo install -m 0755 /tmp/rclone/rclone-v1.67.0-linux-amd64/rclone /usr/local/bin/rclone
+
+      - name: Confirm the release prefix exists and is complete
+        run: |
+          set -euo pipefail
+          # Same guard as upload.yaml: this value reaches a sed replacement, a
+          # commit message and an object key.
+          case "$RELEASE" in
+            "" | *[!0-9a-f]*) echo "release must be a lowercase hex commit sha" >&2; exit 1 ;;
+          esac
+          n=$(rclone lsf "home:quanianitis-site/releases/${RELEASE}" --recursive --files-only --s3-no-check-bucket | wc -l)
+          echo "releases/${RELEASE} holds ${n} objects"
+          # An empty or half-written prefix would roll the pod onto a site with
+          # no index.html; refusing here is cheaper than discovering it live.
+          test "$n" -gt 0
+
+      - name: Flip the release pointer
+        env:
+          GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch main \
+            "https://x-access-token:${GH_TOKEN}@github.com/ian-cq/homelab.git" /tmp/homelab
+          cd /tmp/homelab
+          sed -i "s|^prefix=.*|prefix=releases/${RELEASE}|" \
+            infra/charts/quanianitis-site/s3.env
+          # Rolling back to what is already served is a no-op, not an error:
+          # `git commit -am` with nothing staged would trip set -e.
+          if git diff --quiet; then
+            echo "already serving releases/${RELEASE}; nothing to do"
+            exit 0
+          fi
+          git -c user.name=quanianitis-ci -c user.email=ci@quanianitis.com \
+            commit -am "rollback: staging.quanianitis.com -> releases/${RELEASE}"
+          git push origin HEAD:main

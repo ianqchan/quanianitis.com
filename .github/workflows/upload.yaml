@@ -1,5 +1,5 @@
 name: quanianitis.com upload blog
-  
+
 on:
   workflow_dispatch:
   push:
@@ -39,41 +39,127 @@ jobs:
           name: build-artifacts
           path: ./out
 
+  # staging.quanianitis.com is served by the homelab, not by Google Cloud.
+  # Origin is a Rook/Ceph object store bucket `quanianitis-site`, mirrored into
+  # an nginx pod by ian-cq/homelab (infra/charts/quanianitis-site) and exposed
+  # through the existing frp tunnel + Envoy Gateway listener `site-staging`.
+  #
+  # Two steps, in this order, and the order is the whole design:
+  #   1. upload the export to an immutable prefix releases/<sha>/ — nothing is
+  #      served yet; a failed or partial upload is invisible to visitors.
+  #   2. commit the new prefix to the homelab repo — that commit *is* the
+  #      deploy, and ArgoCD rolls a pod that mirrors exactly that prefix.
+  # Rollback (see rollback-staging.yaml) is step 2 alone, pointing back at an
+  # older prefix that was never overwritten.
+  #
+  # Secrets on the `staging` environment:
+  #   HOMELAB_S3_ENDPOINT   https://storage.api.quanianitis.com
+  #   HOMELAB_S3_ACCESS_KEY Ceph site-publisher access key
+  #   HOMELAB_S3_SECRET_KEY Ceph site-publisher secret key
+  #   HOMELAB_REPO_TOKEN    GitHub token, Contents:Write on ian-cq/homelab only
   deploy-staging:
     runs-on: ubuntu-latest
     needs: build-and-upload
     environment: staging
     if: github.event_name != 'release'
-    permissions: # for google creds
+    permissions:
       contents: read
-      id-token: 'write'
     steps:
-      - uses: 'actions/checkout@v4'
       - name: Pull artifacts
         uses: actions/download-artifact@v4
         with:
           name: build-artifacts
           path: ./out
 
-      - id: 'auth'
-        uses: 'google-github-actions/auth@v2'
-        with:
-          project_id: 'personal-quanianitis'
-          workload_identity_provider: 'projects/114204026619/locations/global/workloadIdentityPools/quanianitis/providers/github'
-          service_account: quanianitis-s3-uploader@personal-quanianitis.iam.gserviceaccount.com
+      # Pinned, and deliberately the same version as the mirror init container's
+      # image (infra/charts/quanianitis-site/deployment.yaml) so a flag that
+      # works here works there.
+      - name: Install rclone
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/rclone.zip \
+            https://downloads.rclone.org/v1.67.0/rclone-v1.67.0-linux-amd64.zip
+          unzip -q /tmp/rclone.zip -d /tmp/rclone
+          sudo install -m 0755 /tmp/rclone/rclone-v1.67.0-linux-amd64/rclone /usr/local/bin/rclone
+          rclone version | head -1
 
-      - id: 'deploy'
-        uses: 'google-github-actions/upload-cloud-storage@v2'
-        with:
-          project_id: 'personal-quanianitis'
-          path: './out'
-          destination: 'staging.quanianitis.com'
-          parent: false
+      - name: Upload release prefix
+        env:
+          RCLONE_CONFIG_HOME_TYPE: s3
+          RCLONE_CONFIG_HOME_PROVIDER: Ceph
+          RCLONE_CONFIG_HOME_ENDPOINT: ${{ secrets.HOMELAB_S3_ENDPOINT }}
+          RCLONE_CONFIG_HOME_ACCESS_KEY_ID: ${{ secrets.HOMELAB_S3_ACCESS_KEY }}
+          RCLONE_CONFIG_HOME_SECRET_ACCESS_KEY: ${{ secrets.HOMELAB_S3_SECRET_KEY }}
+          # Required: the gateway route is bound to the path prefix
+          # /quanianitis-site on one hostname. Virtual-host style addressing
+          # would try to reach quanianitis-site.storage.api.quanianitis.com,
+          # which has no record and no route.
+          RCLONE_CONFIG_HOME_FORCE_PATH_STYLE: "true"
+        run: |
+          set -euo pipefail
+          dest="home:quanianitis-site/releases/${GITHUB_SHA}"
+          rclone copy ./out "$dest" --s3-no-check-bucket --transfers 8 --checkers 8 \
+            --stats-one-line --stats 30s -v
+          # Refuse to point the cluster at a prefix we did not fully write.
+          # --one-way checks every local file exists remotely with the same size
+          # and MD5 (these objects are all single-part, so the ETag is the MD5).
+          # A file count would not catch a truncated object, and CACHEDIR.TAG is
+          # excluded because rclone may add it to the prefix on its own.
+          rclone check ./out "$dest" --one-way --exclude CACHEDIR.TAG \
+            --s3-no-check-bucket -v --stats-one-line
+
+      - name: Flip the release pointer
+        env:
+          GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Guard before the sed: the value is interpolated into both a sed
+          # replacement and a commit message, so it must be a bare object sha.
+          case "$GITHUB_SHA" in
+            *[!0-9a-f]* | "") echo "unexpected GITHUB_SHA: $GITHUB_SHA" >&2; exit 1 ;;
+          esac
+          git clone --depth 1 --branch main \
+            "https://x-access-token:${GH_TOKEN}@github.com/ian-cq/homelab.git" /tmp/homelab
+          cd /tmp/homelab
+          sed -i "s|^prefix=.*|prefix=releases/${GITHUB_SHA}|" \
+            infra/charts/quanianitis-site/s3.env
+          # No diff means this sha is already what the cluster serves (a re-run).
+          # Quiet success, not a failure: `git commit` with nothing staged would
+          # trip set -e.
+          if git diff --quiet; then
+            echo "pointer unchanged (releases/${GITHUB_SHA} is already deployed)"
+            exit 0
+          fi
+          git -c user.name=quanianitis-ci -c user.email=ci@quanianitis.com \
+            commit -am "deploy: staging.quanianitis.com -> releases/${GITHUB_SHA}"
+          git push origin HEAD:main
+
+      # Single 3 GiB OSD, so old releases are a real cost rather than a tidy-up.
+      # 90 days is far more history than a pointer rollback ever needs. Failure
+      # here must not fail the deploy: content is published and the pointer is
+      # already correct.
+      - name: Prune release prefixes older than 90 days
+        continue-on-error: true
+        env:
+          RCLONE_CONFIG_HOME_TYPE: s3
+          RCLONE_CONFIG_HOME_PROVIDER: Ceph
+          RCLONE_CONFIG_HOME_ENDPOINT: ${{ secrets.HOMELAB_S3_ENDPOINT }}
+          RCLONE_CONFIG_HOME_ACCESS_KEY_ID: ${{ secrets.HOMELAB_S3_ACCESS_KEY }}
+          RCLONE_CONFIG_HOME_SECRET_ACCESS_KEY: ${{ secrets.HOMELAB_S3_SECRET_KEY }}
+          RCLONE_CONFIG_HOME_FORCE_PATH_STYLE: "true"
+        run: |
+          # --exclude protects the prefix that was just deployed. Without it, a
+          # blog left untouched for four months would prune its own live
+          # release: the running pod keeps serving from its mirrored emptyDir, so
+          # the loss stays invisible until the next restart, where the mirror
+          # guard then fails the rollout.
+          rclone delete home:quanianitis-site/releases --min-age 90d --rmdirs \
+            --exclude "/${GITHUB_SHA}/**" --s3-no-check-bucket -v --stats-one-line
 
   deploy-production:
     runs-on: ubuntu-latest
     needs: build-and-upload
-    if: github.event_name == 'release' 
+    if: github.event_name == 'release'
     environment: production
     permissions: # for google creds
       contents: read
