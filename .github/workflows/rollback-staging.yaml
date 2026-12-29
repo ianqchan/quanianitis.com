@@ -7,7 +7,7 @@ name: quanianitis.com rollback staging
 #
 # The input is the *site* commit sha whose export should be served — the same
 # sha that appears in the deploy commit message of the upload run, and in
-# infra/charts/quanianitis-site/s3.env of the homelab repo at that time.
+# infra/charts/quanianitis-site/release.conf of the homelab repo at that time.
 #
 # This is deliberately the deploy-staging job of upload.yaml minus the build and
 # the upload: if it ever needs the upload too, the release was not immutable and
@@ -68,7 +68,7 @@ jobs:
             "https://x-access-token:${GH_TOKEN}@github.com/ian-cq/homelab.git" /tmp/homelab
           cd /tmp/homelab
           sed -i "s|^prefix=.*|prefix=releases/${RELEASE}|" \
-            infra/charts/quanianitis-site/s3.env
+            infra/charts/quanianitis-site/release.conf
           # Rolling back to what is already served is a no-op, not an error:
           # `git commit -am` with nothing staged would trip set -e.
           if git diff --quiet; then

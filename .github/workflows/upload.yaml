@@ -122,7 +122,7 @@ jobs:
             "https://x-access-token:${GH_TOKEN}@github.com/ian-cq/homelab.git" /tmp/homelab
           cd /tmp/homelab
           sed -i "s|^prefix=.*|prefix=releases/${GITHUB_SHA}|" \
-            infra/charts/quanianitis-site/s3.env
+            infra/charts/quanianitis-site/release.conf
           # No diff means this sha is already what the cluster serves (a re-run).
           # Quiet success, not a failure: `git commit` with nothing staged would
           # trip set -e.
